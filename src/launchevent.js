@@ -21,7 +21,7 @@
 
 var OOH_CONFIG = {
   startHour: 7,   // working day starts 07:00
-  endHour: 11,    // working day ends 18:00 (18:00 itself counts as out of hours)
+  endHour: 18,    // working day ends 18:00 (18:00 itself counts as out of hours)
   sendHour: 7,    // scheduled emails are delivered at 07:00
   sendMinute: 0,
   // Mon=1 ... Fri=5
@@ -42,7 +42,7 @@ var OOH_BANK_HOLIDAYS = [
 ];
 // BANK_HOLIDAYS_END
 
-var OOH_VERSION = "v4";
+var OOH_VERSION = "v5";
 var OOH_BYPASS_KEY = "oakSendImmediately";
 var OOH_INFOBAR_KEY = "oakOutOfHours";
 var OOH_BYPASS_INFOBAR_KEY = "oakSendImmediatelyOn";
@@ -279,12 +279,27 @@ function onMessageSendHandler(event) {
           return oohWithTimeout(
             oohPromise(function (cb) { item.delayDeliveryTime.setAsync(when, cb); }), 8000, null)
             .then(function (r) {
-              if (oohSucceeded(r)) return { allow: true };
-              return {
-                allow: false,
-                message: "Out-of-Hours Send couldn't schedule this email for " + oohDescribe(when) +
-                  ". Try Send again, or use 'Send immediately' if it needs to go now."
-              };
+              if (!oohSucceeded(r)) {
+                return {
+                  allow: false,
+                  message: "Out-of-Hours Send couldn't schedule this email for " + oohDescribe(when) +
+                    " (" + (r && r.error ? r.error.message : "no response") +
+                    "). Try Send again, or use 'Send immediately' if it needs to go now. [" + OOH_VERSION + "]"
+                };
+              }
+              // Read the time back to make sure Outlook actually stored it before letting the email go.
+              return oohWithTimeout(
+                oohPromise(function (cb) { item.delayDeliveryTime.getAsync(cb); }), 4000, null)
+                .then(function (check) {
+                  var stored = oohSucceeded(check) && check.value ? new Date(check.value).getTime() : 0;
+                  if (stored && Math.abs(stored - when.getTime()) < 120000) return { allow: true };
+                  return {
+                    allow: false,
+                    message: "This Outlook didn't keep the scheduled time (" + oohDescribe(when) +
+                      "), so the email was not sent. Use 'Send immediately' to send now, or send it from classic Outlook. [" +
+                      OOH_VERSION + "]"
+                  };
+                });
             });
         });
     })
