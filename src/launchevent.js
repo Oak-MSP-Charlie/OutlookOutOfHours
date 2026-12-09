@@ -21,7 +21,7 @@
 
 var OOH_CONFIG = {
   startHour: 7,   // working day starts 07:00
-  endHour: 11,    // working day ends 18:00 (18:00 itself counts as out of hours)
+  endHour: 18,    // working day ends 18:00 (18:00 itself counts as out of hours)
   sendHour: 7,    // scheduled emails are delivered at 07:00
   sendMinute: 0,
   // Mon=1 ... Fri=5
@@ -42,7 +42,7 @@ var OOH_BANK_HOLIDAYS = [
 ];
 // BANK_HOLIDAYS_END
 
-var OOH_VERSION = "v3";
+var OOH_VERSION = "v4";
 var OOH_BYPASS_KEY = "oakSendImmediately";
 var OOH_INFOBAR_KEY = "oakOutOfHours";
 var OOH_BYPASS_INFOBAR_KEY = "oakSendImmediatelyOn";
@@ -319,6 +319,39 @@ function onNewMessageComposeHandler(event) {
   Promise.all(jobs).then(function () { event.completed(); }, function () { event.completed(); });
 }
 
+/* ---------- OnMessageRecipientsChanged: same banner, second trigger ---------- */
+// Backup for Outlook on the web / new Outlook, where OnNewMessageCompose doesn't always fire.
+// Also refreshes the delivery time shown if the email has been open a while.
+
+function onMessageRecipientsChangedHandler(event) {
+  var finished = false;
+  function finish() {
+    if (finished) return;
+    finished = true;
+    try { event.completed(); } catch (e) { /* ignore */ }
+  }
+  setTimeout(finish, 10000);
+
+  var item;
+  try { item = Office.context.mailbox.item; } catch (e) { finish(); return; }
+
+  var when = oohGetScheduledTime(new Date());
+  if (!when) {
+    // Now inside working hours: clear any stale out-of-hours banner.
+    oohRemoveInfobar(item, OOH_INFOBAR_KEY).then(finish, finish);
+    return;
+  }
+
+  oohGetBypass(item)
+    .then(function (bypass) {
+      if (bypass) return null; // "Send immediately is ON" banner is already showing
+      return oohInfobar(item, OOH_INFOBAR_KEY,
+        "Out of hours: if sent now, this email will be delivered " + oohDescribe(when) +
+        ". Use 'Send immediately' to override. [" + OOH_VERSION + "]");
+    })
+    .then(finish, finish);
+}
+
 /* ---------- Ribbon button: toggle "Send immediately" ---------- */
 
 function toggleSendImmediately(event) {
@@ -375,6 +408,7 @@ if (typeof Office !== "undefined" && typeof Office.onReady === "function") {
 if (typeof Office !== "undefined" && Office.actions && Office.actions.associate) {
   Office.actions.associate("onMessageSendHandler", onMessageSendHandler);
   Office.actions.associate("onNewMessageComposeHandler", onNewMessageComposeHandler);
+  Office.actions.associate("onMessageRecipientsChangedHandler", onMessageRecipientsChangedHandler);
   Office.actions.associate("toggleSendImmediately", toggleSendImmediately);
 }
 
