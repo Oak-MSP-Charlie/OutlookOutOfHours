@@ -21,7 +21,7 @@
 
 var OOH_CONFIG = {
   startHour: 7,   // working day starts 07:00
-  endHour: 18,    // working day ends 18:00 (18:00 itself counts as out of hours)
+  endHour: 11,    // working day ends 18:00 (18:00 itself counts as out of hours)
   sendHour: 7,    // scheduled emails are delivered at 07:00
   sendMinute: 0,
   // Mon=1 ... Fri=5
