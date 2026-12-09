@@ -160,19 +160,59 @@ function oohSucceeded(result) {
   return result && result.status === Office.AsyncResultStatus.Succeeded;
 }
 
+// Adds a time limit so a callback that never fires can't leave Outlook waiting.
+function oohWithTimeout(promise, ms, fallback) {
+  return Promise.race([
+    promise,
+    new Promise(function (resolve) { setTimeout(function () { resolve(fallback); }, ms); })
+  ]);
+}
+
+// The "Send immediately" flag is stored two ways (session data and a custom property on
+// the draft) so it is seen whichever Outlook runtime handles the Send.
+function oohLoadCustomProps(item) {
+  if (!item.loadCustomPropertiesAsync) return Promise.resolve(null);
+  return oohWithTimeout(
+    oohPromise(function (cb) { item.loadCustomPropertiesAsync(cb); })
+      .then(function (r) { return oohSucceeded(r) ? r.value : null; }),
+    5000, null);
+}
+
 // Has the "Send immediately" button been switched on for this email?
 function oohGetBypass(item) {
-  if (!item.sessionData) return Promise.resolve(false);
-  return oohPromise(function (cb) { item.sessionData.getAsync(OOH_BYPASS_KEY, cb); })
-    .then(function (r) { return oohSucceeded(r) && r.value === "true"; });
+  var fromSession = !item.sessionData ? Promise.resolve(false) : oohWithTimeout(
+    oohPromise(function (cb) { item.sessionData.getAsync(OOH_BYPASS_KEY, cb); })
+      .then(function (r) { return oohSucceeded(r) && r.value === "true"; }),
+    5000, false);
+
+  return fromSession.then(function (on) {
+    if (on) return true;
+    return oohLoadCustomProps(item).then(function (props) {
+      return !!props && props.get(OOH_BYPASS_KEY) === "true";
+    });
+  });
 }
 
 function oohSetBypass(item, on) {
-  if (!item.sessionData) return Promise.resolve({ status: "failed" });
-  if (on) {
-    return oohPromise(function (cb) { item.sessionData.setAsync(OOH_BYPASS_KEY, "true", cb); });
-  }
-  return oohPromise(function (cb) { item.sessionData.removeAsync(OOH_BYPASS_KEY, cb); });
+  var sessionJob = !item.sessionData ? Promise.resolve(false) : oohWithTimeout(
+    oohPromise(function (cb) {
+      if (on) item.sessionData.setAsync(OOH_BYPASS_KEY, "true", cb);
+      else item.sessionData.removeAsync(OOH_BYPASS_KEY, cb);
+    }).then(oohSucceeded),
+    5000, false);
+
+  var propsJob = oohLoadCustomProps(item).then(function (props) {
+    if (!props) return false;
+    if (on) props.set(OOH_BYPASS_KEY, "true");
+    else props.remove(OOH_BYPASS_KEY);
+    return oohWithTimeout(
+      oohPromise(function (cb) { props.saveAsync(cb); }).then(oohSucceeded),
+      5000, false);
+  });
+
+  return Promise.all([sessionJob, propsJob]).then(function (results) {
+    return { status: results[0] || results[1] ? Office.AsyncResultStatus.Succeeded : "failed" };
+  });
 }
 
 function oohInfobar(item, key, message) {
@@ -260,7 +300,22 @@ function onNewMessageComposeHandler(event) {
 /* ---------- Ribbon button: toggle "Send immediately" ---------- */
 
 function toggleSendImmediately(event) {
-  var item = Office.context.mailbox.item;
+  var finished = false;
+  function finish() {
+    if (finished) return;
+    finished = true;
+    try { event.completed(); } catch (e) { /* ignore */ }
+  }
+  // Never leave the "working on your request" message stuck.
+  setTimeout(finish, 15000);
+
+  var item;
+  try {
+    item = Office.context.mailbox.item;
+  } catch (e) {
+    finish();
+    return;
+  }
 
   oohGetBypass(item)
     .then(function (current) {
@@ -284,10 +339,16 @@ function toggleSendImmediately(event) {
         });
       });
     })
-    .then(function () { event.completed(); }, function () { event.completed(); });
+    .then(finish, finish);
 }
 
 /* ---------- Registration ---------- */
+
+// Ribbon commands in classic Outlook need Office to be initialised before they can use
+// the mailbox; without this the button gets stuck on "working on your request".
+if (typeof Office !== "undefined" && typeof Office.onReady === "function") {
+  Office.onReady(function () {});
+}
 
 if (typeof Office !== "undefined" && Office.actions && Office.actions.associate) {
   Office.actions.associate("onMessageSendHandler", onMessageSendHandler);
