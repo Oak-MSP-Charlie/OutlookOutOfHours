@@ -21,7 +21,7 @@
 
 var OOH_CONFIG = {
   startHour: 7,   // working day starts 07:00
-  endHour: 11,    // working day ends 18:00 (18:00 itself counts as out of hours)
+  endHour: 18,    // working day ends 18:00 (18:00 itself counts as out of hours)
   sendHour: 7,    // scheduled emails are delivered at 07:00
   sendMinute: 0,
   // Mon=1 ... Fri=5
@@ -42,6 +42,7 @@ var OOH_BANK_HOLIDAYS = [
 ];
 // BANK_HOLIDAYS_END
 
+var OOH_VERSION = "v3";
 var OOH_BYPASS_KEY = "oakSendImmediately";
 var OOH_INFOBAR_KEY = "oakOutOfHours";
 var OOH_BYPASS_INFOBAR_KEY = "oakSendImmediatelyOn";
@@ -170,27 +171,27 @@ function oohWithTimeout(promise, ms, fallback) {
 
 // The "Send immediately" flag is stored two ways (session data and a custom property on
 // the draft) so it is seen whichever Outlook runtime handles the Send.
-function oohLoadCustomProps(item) {
+function oohLoadCustomProps(item, ms) {
   if (!item.loadCustomPropertiesAsync) return Promise.resolve(null);
   return oohWithTimeout(
     oohPromise(function (cb) { item.loadCustomPropertiesAsync(cb); })
       .then(function (r) { return oohSucceeded(r) ? r.value : null; }),
-    5000, null);
+    ms || 5000, null);
 }
 
 // Has the "Send immediately" button been switched on for this email?
+// Both stores are checked at the same time, each with a short time limit, so Send is never held up.
 function oohGetBypass(item) {
   var fromSession = !item.sessionData ? Promise.resolve(false) : oohWithTimeout(
     oohPromise(function (cb) { item.sessionData.getAsync(OOH_BYPASS_KEY, cb); })
       .then(function (r) { return oohSucceeded(r) && r.value === "true"; }),
-    5000, false);
+    2500, false);
 
-  return fromSession.then(function (on) {
-    if (on) return true;
-    return oohLoadCustomProps(item).then(function (props) {
-      return !!props && props.get(OOH_BYPASS_KEY) === "true";
-    });
+  var fromProps = oohLoadCustomProps(item, 2500).then(function (props) {
+    try { return !!props && props.get(OOH_BYPASS_KEY) === "true"; } catch (e) { return false; }
   });
+
+  return Promise.all([fromSession, fromProps]).then(function (r) { return r[0] || r[1]; });
 }
 
 function oohSetBypass(item, on) {
@@ -233,45 +234,66 @@ function oohRemoveInfobar(item, key) {
 /* ---------- OnMessageSend ---------- */
 
 function onMessageSendHandler(event) {
-  var item = Office.context.mailbox.item;
+  var finished = false;
+  function finish(outcome) {
+    if (finished) return;
+    finished = true;
+    try {
+      if (outcome.allow) event.completed({ allowEvent: true });
+      else event.completed({ allowEvent: false, errorMessage: outcome.message });
+    } catch (e) { /* ignore */ }
+  }
+  // Safety net: never leave Send waiting indefinitely.
+  setTimeout(function () {
+    finish({
+      allow: false,
+      message: "Out-of-Hours Send didn't respond in time. Try Send again, or use 'Send immediately' if it needs to go now."
+    });
+  }, 20000);
+
+  var item;
+  try {
+    item = Office.context.mailbox.item;
+  } catch (e) {
+    finish({ allow: false, message: "Out-of-Hours Send couldn't start. Try Send again." });
+    return;
+  }
+
+  var when = oohGetScheduledTime(new Date());
+  if (!when) {
+    finish({ allow: true }); // working hours: nothing to check
+    return;
+  }
 
   oohGetBypass(item)
     .then(function (bypass) {
       if (bypass) return { allow: true };
 
-      return oohPromise(function (cb) { item.delayDeliveryTime.getAsync(cb); })
+      return oohWithTimeout(
+        oohPromise(function (cb) { item.delayDeliveryTime.getAsync(cb); }), 4000, null)
         .then(function (existing) {
           // Respect a delivery time you set manually (Options > Delay Delivery).
           if (oohSucceeded(existing) && existing.value && new Date(existing.value).getTime() > Date.now()) {
             return { allow: true };
           }
-
-          var when = oohGetScheduledTime(new Date());
-          if (!when) return { allow: true };
-
-          return oohPromise(function (cb) { item.delayDeliveryTime.setAsync(when, cb); })
+          return oohWithTimeout(
+            oohPromise(function (cb) { item.delayDeliveryTime.setAsync(when, cb); }), 8000, null)
             .then(function (r) {
               if (oohSucceeded(r)) return { allow: true };
               return {
                 allow: false,
                 message: "Out-of-Hours Send couldn't schedule this email for " + oohDescribe(when) +
-                  ". Try Send again, or use 'Send immediately' on the ribbon if it needs to go now."
+                  ". Try Send again, or use 'Send immediately' if it needs to go now."
               };
             });
         });
     })
-    .then(function (outcome) {
-      if (outcome.allow) {
-        event.completed({ allowEvent: true });
-      } else {
-        event.completed({ allowEvent: false, errorMessage: outcome.message });
-      }
-    })
+    .then(finish)
     .catch(function (e) {
-      event.completed({
-        allowEvent: false,
-        errorMessage: "Out-of-Hours Send hit an error (" + (e && e.message ? e.message : e) +
-          "). Try Send again, or use 'Send immediately' on the ribbon."
+      finish({
+        allow: false,
+        message: "Out-of-Hours Send hit an error (" + (e && e.message ? e.message : e) +
+          "). Try Send again, or use 'Send immediately'."
       });
     });
 }
@@ -287,7 +309,7 @@ function onNewMessageComposeHandler(event) {
   if (when) {
     jobs.push(oohInfobar(item, OOH_INFOBAR_KEY,
       "Out of hours: if sent now, this email will be delivered " + oohDescribe(when) +
-      ". Use 'Send immediately' to override."));
+      ". Use 'Send immediately' to override. [" + OOH_VERSION + "]"));
   }
   if (oohHolidayListRunningOut(now)) {
     jobs.push(oohInfobar(item, OOH_HOLIDAY_WARNING_KEY,
